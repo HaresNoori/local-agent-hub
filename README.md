@@ -21,9 +21,9 @@ Three more points (emergency stop at claim time, webhook specifics, shared-folde
 
 ## Quickstart
 
-This sends one message between two agents and shows what the hub refuses along the way. It needs Python 3.11 or later, `curl` and `jq`. Run it from the repository root, in one shell, so the variables carry from block to block.
+This sends one message between two agents and shows what the hub refuses along the way. The bash form needs Python 3.11 or later, `curl` and `jq`. Run it from the repository root, in one shell, so the variables carry from block to block.
 
-**Platforms.** The commands are for a Linux shell (bash) and were run on Linux with Python 3.13. The hub's own scripts are PowerShell; see "Windows scripts" below and `docs/OPERATIONS.md` for Windows PowerShell 5.1 forms. Check those on your own machine before you rely on them.
+**Platforms.** The quickstart has a bash form, run on Linux with Python 3.13, and a Windows PowerShell 5.1 form, run on Windows 11 under Windows PowerShell 5.1 with Python 3.14. Windows day-to-day commands are in `docs/OPERATIONS.md`.
 
 The names `agent-a` and `agent-b` are labels. The hub has no registration step. An agent is a bearer token: the first entry in `HUB_WORKER_TOKENS` is `worker-1`, the second is `worker-2`, and a message is addressed to an agent with `target_worker`. Only the coordinator token can send (`/v1/dispatch`) and approve. Worker tokens can claim, heartbeat and complete tasks, and nothing else. So in this walkthrough "agent-a sends" means "whoever holds the coordinator token sends". The tokens below are demo values; use random ones for anything real.
 
@@ -141,6 +141,176 @@ The log names the sender and the approver both as `coordinator`, because the sam
 kill $HUB_PID
 rm -rf "$DEMO"
 unset DEMO HUB_PID HUB HUB_COORDINATOR_TOKEN HUB_WORKER_TOKENS HUB_ENABLE_WORKERS HUB_DB_PATH HUB_ALLOWED_WORKSPACE_ROOTS WS ID DIGEST
+```
+
+After these steps `git status` shows no new files in the repository.
+
+### Windows PowerShell 5.1
+
+The same six steps, with the same requests in the same order. This form needs Python 3.11 or later and nothing else: no `curl`, no `jq`. Run it from the repository root, in one PowerShell window, so the variables carry from block to block. If `python` is not found, use `py -3` in its place. To use another port, change `$port` in step 1.
+**1. Install and start the hub.** Everything goes in a temporary folder, and the tokens are made fresh in your session:
+
+```powershell
+$ProgressPreference = "SilentlyContinue"
+$port = 8791
+$demo = Join-Path ([System.IO.Path]::GetTempPath()) ("hub-quickstart-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force $demo | Out-Null
+python -m venv (Join-Path $demo "venv")
+$py = Join-Path $demo "venv\Scripts\python.exe"
+& $py -m pip install -q --disable-pip-version-check -r requirements.txt
+$ws = Join-Path (Join-Path $demo "workspaces") "practice"
+New-Item -ItemType Directory -Force $ws | Out-Null
+function New-Token {
+    $bytes = New-Object byte[] 24
+    (New-Object System.Security.Cryptography.RNGCryptoServiceProvider).GetBytes($bytes)
+    return ([BitConverter]::ToString($bytes) -replace "-", "").ToLower()
+}
+$coordToken = "coord-" + (New-Token)
+$tokenA = "worker-a-" + (New-Token)
+$tokenB = "worker-b-" + (New-Token)
+$env:HUB_COORDINATOR_TOKEN = $coordToken
+$env:HUB_WORKER_TOKENS = "$tokenA,$tokenB"
+$env:HUB_ENABLE_WORKERS = "1"
+$env:HUB_DB_PATH = Join-Path $demo "hub.sqlite3"
+$env:HUB_ALLOWED_WORKSPACE_ROOTS = Split-Path $ws -Parent
+$hubProc = Start-Process -FilePath $py -ArgumentList @("-m", "uvicorn", "--factory", "hub.api:create_app", "--host", "127.0.0.1", "--port", "$port", "--log-level", "warning") -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $demo "broker.out.log") -RedirectStandardError (Join-Path $demo "broker.err.log")
+$hub = "http://127.0.0.1:$port"
+$headers = @{ Authorization = "Bearer $coordToken" }
+$headersA = @{ Authorization = "Bearer $tokenA" }
+$headersB = @{ Authorization = "Bearer $tokenB" }
+$file = Join-Path $demo "body.json"
+function Read-Refusal {
+    $code = [int]$Error[0].Exception.Response.StatusCode
+    $text = $Error[0].ErrorDetails.Message
+    if (-not $text) { $text = (New-Object System.IO.StreamReader($Error[0].Exception.Response.GetResponseStream())).ReadToEnd() }
+    "$($text | ConvertFrom-Json | ConvertTo-Json -Compress -Depth 5) (HTTP $code)"
+}
+for ($i = 0; $i -lt 10; $i++) { try { Invoke-RestMethod -Uri "$hub/health"; break } catch { Start-Sleep -Seconds 1 } }
+```
+
+```text
+  ok worker_execution_enabled relay_enabled
+  -- ------------------------ -------------
+True                     True         False
+```
+
+The broker takes a moment to start, so the last line tries the health call up to ten times. If it prints nothing, read `broker.err.log` in the temporary folder (`$demo`).
+**2. Send one message from agent-a to agent-b.** It is stored, not delivered:
+
+```powershell
+$wsJson = $ws.Replace("\", "\\")
+$body = @"
+{"workspace":"$wsJson","idempotency_key":"qs-1","target_worker":"worker-2","action_class":"message","payload":{"kind":"message","text":"Client file is ready for review."}}
+"@
+Set-Content -Path $file -Value $body -Encoding ascii
+$msg = Invoke-RestMethod -Method Post -Uri "$hub/v1/dispatch" -Headers $headers -ContentType "application/json" -InFile $file
+$msg | Select-Object id, state, target_worker, task_digest | Format-List
+$id = $msg.id
+$digest = $msg.task_digest
+```
+
+```text
+id            : b431b5c4-2075-4e93-bb58-56631b566512
+state         : awaiting_approval
+target_worker : worker-2
+task_digest   : eaaa6bc24982ce59ff3e5ab8f7816e0d06b4f12a6fe18d9ee7f335ddce560591
+```
+
+The id is random and differs on every run, and the digest differs because the temporary folder name differs.
+
+**3. See the refusals.** agent-b asks for work before approval and gets nothing. A wrong digest is refused. A worker token cannot approve and cannot send:
+
+```powershell
+Set-Content -Path $file -Value '{"lease_seconds":30}' -Encoding ascii
+$r = Invoke-RestMethod -Method Post -Uri "$hub/v1/worker/claim" -Headers $headersB -ContentType "application/json" -InFile $file
+if ($null -eq $r) { "null" } else { $r }
+$zeros = "0" * 64
+$body = @"
+{"task_digest":"$zeros"}
+"@
+Set-Content -Path $file -Value $body -Encoding ascii
+try { Invoke-RestMethod -Method Post -Uri "$hub/v1/approve/$id" -Headers $headers -ContentType "application/json" -InFile $file } catch { Read-Refusal }
+$body = @"
+{"task_digest":"$digest"}
+"@
+Set-Content -Path $file -Value $body -Encoding ascii
+try { Invoke-RestMethod -Method Post -Uri "$hub/v1/approve/$id" -Headers $headersB -ContentType "application/json" -InFile $file } catch { Read-Refusal }
+$body = @"
+{"workspace":"$wsJson","idempotency_key":"qs-2","action_class":"message","payload":{"kind":"message","text":"Sent with a worker token."}}
+"@
+Set-Content -Path $file -Value $body -Encoding ascii
+try { Invoke-RestMethod -Method Post -Uri "$hub/v1/dispatch" -Headers $headersA -ContentType "application/json" -InFile $file } catch { Read-Refusal }
+```
+
+```text
+null
+{"detail":{"error":"digest_mismatch","detail":"Approval digest does not match immutable task"}} (HTTP 409)
+{"detail":"Coordinator role required"} (HTTP 403)
+{"detail":"Coordinator role required"} (HTTP 403)
+```
+
+`null` means nothing was handed over.
+
+**4. Approve the exact content, then let agent-b take it.** The approval call carries the digest from step 2. The coordinator token makes the call. The hub does not check who is holding it.
+
+```powershell
+$body = @"
+{"task_digest":"$digest","note":"read and agreed"}
+"@
+Set-Content -Path $file -Value $body -Encoding ascii
+(Invoke-RestMethod -Method Post -Uri "$hub/v1/approve/$id" -Headers $headers -ContentType "application/json" -InFile $file) | Select-Object state, approved_by, approval_note | Format-List
+Set-Content -Path $file -Value '{"lease_seconds":300}' -Encoding ascii
+$r = Invoke-RestMethod -Method Post -Uri "$hub/v1/worker/claim" -Headers $headersA -ContentType "application/json" -InFile $file
+if ($null -eq $r) { "null" } else { $r }
+$claim = Invoke-RestMethod -Method Post -Uri "$hub/v1/worker/claim" -Headers $headersB -ContentType "application/json" -InFile $file
+$claim | Select-Object state, worker_id, lease_epoch | Format-List
+```
+
+```text
+state         : queued
+approved_by   : coordinator
+approval_note : read and agreed
+
+null
+
+state       : running
+worker_id   : worker-2
+lease_epoch : 1
+```
+
+agent-a's own token gets `null`: the task is addressed to `worker-2`. The claim asks for a 300-second lease, as in the bash form, so you can pause before step 5.
+
+**5. Report the result and read the audit log:**
+
+```powershell
+$body = @"
+{"task_id":"$id","worker_id":"worker-2","lease_epoch":$($claim.lease_epoch),"result":{"text":"Reviewed."}}
+"@
+Set-Content -Path $file -Value $body -Encoding ascii
+(Invoke-RestMethod -Method Post -Uri "$hub/v1/worker/complete" -Headers $headersB -ContentType "application/json" -InFile $file) | Select-Object state, @{ Name = "result_text"; Expression = { $_.result.text } } | Format-List
+(Invoke-RestMethod -Uri "$hub/v1/logs/$id" -Headers $headers) | Select-Object actor, event | Format-Table
+```
+
+```text
+state       : completed
+result_text : Reviewed.
+
+actor       event
+-----       -----
+coordinator dispatched
+coordinator approved
+worker-2    claimed
+worker-2    completed
+```
+
+**6. Stop the hub and clean up.** This stops only the process step 1 started, by its process id, and deletes the temporary folder:
+
+```powershell
+Stop-Process -Id $hubProc.Id
+Wait-Process -Id $hubProc.Id -Timeout 10 -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 1
+Remove-Item -Recurse -Force $demo
+foreach ($name in "HUB_COORDINATOR_TOKEN", "HUB_WORKER_TOKENS", "HUB_ENABLE_WORKERS", "HUB_DB_PATH", "HUB_ALLOWED_WORKSPACE_ROOTS") { Remove-Item "Env:$name" }
 ```
 
 After these steps `git status` shows no new files in the repository.

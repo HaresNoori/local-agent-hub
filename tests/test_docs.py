@@ -69,6 +69,21 @@ def section(path: Path, heading: str) -> str:
     return body[start:] if end == -1 else body[start:end]
 
 
+POWERSHELL_HEADING = "### Windows PowerShell 5.1"
+
+
+def bash_quickstart() -> str:
+    """The README quickstart up to the PowerShell form."""
+    return section(ROOT / "README.md", "## Quickstart").split(POWERSHELL_HEADING)[0]
+
+
+def powershell_quickstart() -> str:
+    """The PowerShell form of the README quickstart, from its heading to the next second-level heading."""
+    quick = section(ROOT / "README.md", "## Quickstart")
+    assert POWERSHELL_HEADING in quick, "the README quickstart has no PowerShell form"
+    return POWERSHELL_HEADING + quick.split(POWERSHELL_HEADING, 1)[1]
+
+
 def code_blocks(body: str, language: str) -> str:
     blocks = re.findall(r"```%s\n(.*?)```" % language, body, re.S)
     return "\n".join(blocks).replace("\\\n", " ")
@@ -102,8 +117,8 @@ def normal_path(raw: str) -> tuple[str, set[str]]:
     return path, names
 
 
-def requests_in(body: str):
-    """Every (method, path, query names, where) the text sends or names."""
+def curl_requests(body: str):
+    """Every (method, path, query names, where) the bash blocks send with curl, in order."""
     found = []
     for line in code_blocks(body, "bash").split("\n"):
         if "curl" not in line:
@@ -114,6 +129,12 @@ def requests_in(body: str):
         explicit = re.search(r"-X\s+(\w+)", line)
         method = explicit.group(1) if explicit else ("POST" if re.search(r"\s(-d|--data\S*)\s", line) else "GET")
         found.append((method,) + normal_path(url.group(1)) + ("curl: " + line.strip()[:60],))
+    return found
+
+
+def powershell_requests(body: str):
+    """Every (method, path, query names, where) the powershell blocks send, in order."""
+    found = []
     for line in code_blocks(body, "powershell").split("\n"):
         if "Invoke-RestMethod" not in line:
             continue
@@ -122,6 +143,12 @@ def requests_in(body: str):
             continue
         explicit = re.search(r"-Method\s+(\w+)", line)
         found.append(((explicit.group(1) if explicit else "GET").upper(),) + normal_path(url.group(1)) + ("powershell: " + line.strip()[:60],))
+    return found
+
+
+def requests_in(body: str):
+    """Every (method, path, query names, where) the text sends or names."""
+    found = curl_requests(body) + powershell_requests(body)
     for method, raw in re.findall(r"\b(GET|POST)\s+(/(?:v1/|health)[^\s`'\"\[\]]*)", body):
         found.append((method,) + normal_path(raw) + ("prose: %s %s" % (method, raw),))
     return found
@@ -247,7 +274,7 @@ class WalkthroughTests(unittest.TestCase):
     """Replays the README quickstart in process with the values the README contains."""
 
     def setUp(self):
-        quick = section(ROOT / "README.md", "## Quickstart")
+        quick = bash_quickstart()
         self.quick = quick
         self.coordinator = re.search(r"export HUB_COORDINATOR_TOKEN=(\S+)", quick).group(1)
         self.workers = re.search(r"export HUB_WORKER_TOKENS=(\S+)", quick).group(1).split(",")
@@ -304,6 +331,97 @@ class WalkthroughTests(unittest.TestCase):
         events = self.client.get("/v1/logs/" + task["id"], headers=self.header(self.coordinator)).json()
         self.assertEqual([e["event"] for e in events], self.printed_events)
         self.assertEqual({e["actor"] for e in events[:2]}, {"coordinator"})
+
+
+# ---------------------------------------------------------------- the PowerShell quickstart
+
+AUTOMATIC_VARIABLES = {"_", "null", "true", "false", "args", "input", "error", "env", "psitem", "lastexitcode",
+                       "psscriptroot", "pwd", "home", "matches", "host", "progresspreference", "erroractionpreference"}
+BANNED_IN_POWERSHELL = ["&&", "||", "??", "export ", "python3", "curl ", "jq ", "-ashashtable", "$iswindows", "-skiphttperrorcheck", "out-file"]
+
+
+def unassigned_variables(script: str) -> list[str]:
+    """Variables the script reads before it assigns them. Names the script's functions take as parameters,
+    and the loop variable of a foreach, count as assigned."""
+    assigned = set(AUTOMATIC_VARIABLES)
+    for params in re.findall(r"param\s*\(([^)]*)\)", script) + re.findall(r"function\s+[\w-]+\s*\(([^)]*)\)", script):
+        assigned |= {n.lower() for n in re.findall(r"\$(\w+)", params)}
+    assigned |= {n.lower() for n in re.findall(r"foreach\s*\(\s*\$(\w+)\s+in\b", script)}
+    bad = []
+    for match in re.finditer(r"\$\{?(\w+)\}?(\s*=(?!=))?", script):
+        name = match.group(1).lower()
+        if match.group(2):
+            assigned.add(name)
+        elif name not in assigned:
+            bad.append(match.group(1))
+    return bad
+
+
+class PowerShellQuickstartTests(unittest.TestCase):
+    def setUp(self):
+        self.bash = bash_quickstart()
+        self.ps = powershell_quickstart()
+        self.script = code_blocks(self.ps, "powershell")
+
+    def test_every_route_and_method_the_powershell_quickstart_calls_exists(self):
+        known = app_routes()
+        calls = powershell_requests(self.ps)
+        self.assertTrue(calls, "the PowerShell quickstart calls nothing")
+        for method, path, queries, where in calls:
+            with self.subTest(request=where):
+                self.assertIn((method, path), known, "the PowerShell quickstart calls %s %s, which the API does not serve" % (method, path))
+                self.assertFalse(queries - known[(method, path)])
+
+    def test_the_two_forms_call_the_same_routes_in_the_same_order(self):
+        bash = [(m, p) for m, p, _q, _w in curl_requests(self.bash)]
+        powershell = [(m, p) for m, p, _q, _w in powershell_requests(self.ps)]
+        self.assertTrue(bash and powershell)
+        self.assertEqual(powershell, bash)
+
+    def test_the_two_forms_send_the_same_worker_names_and_lease_lengths(self):
+        for pattern in (r'lease_seconds\\?":(\d+)', r'target_worker\\?":\\?"([\w-]+)', r'worker_id\\?":\\?"([\w-]+)', r'idempotency_key\\?":\\?"([\w-]+)'):
+            with self.subTest(pattern=pattern):
+                bash = re.findall(pattern, code_blocks(self.bash, "bash"))
+                powershell = re.findall(pattern, self.script)
+                self.assertTrue(bash and powershell)
+                self.assertEqual(set(powershell), set(bash))
+
+    def test_the_powershell_quickstart_starts_the_same_server_entry_point_on_loopback(self):
+        match = re.search(r"--factory\W+([\w.]+):(\w+)", self.script)
+        self.assertIsNotNone(match, "the PowerShell quickstart does not start the server with --factory")
+        module, function = match.groups()
+        self.assertTrue(defines(ast.parse(text_of(ROOT / (module.replace(".", "/") + ".py"))), function))
+        self.assertIn('"127.0.0.1"', self.script)
+        uses = re.findall(r"-Id\s+(\$\w+)\.Id", self.script)
+        self.assertTrue(uses, "clean-up must stop the server by process id")
+        self.assertEqual(uses.count("$hubProc"), len(re.findall(r"-Id\s+\$\w+\.Id", self.script)),
+                         "clean-up must act on the process id recorded when the server started")
+
+    def test_no_bash_only_or_banned_syntax_inside_any_powershell_fence(self):
+        for doc in OWN_DOCS:
+            for index, block in enumerate(re.findall(r"```powershell\n(.*?)```", text_of(doc), re.S)):
+                for token in BANNED_IN_POWERSHELL:
+                    with self.subTest(doc=doc.name, block=index, token=token):
+                        self.assertNotIn(token, block.lower(),"%s: a powershell block contains %r" % (doc.name, token))
+                with self.subTest(doc=doc.name, block=index, token="ternary"):
+                    self.assertIsNone(re.search(r"\s\?\s+\S.*\s:\s", block), "%s: a powershell block uses a ternary" % doc.name)
+
+    def test_every_variable_is_assigned_before_it_is_used(self):
+        self.assertTrue(self.script.strip())
+        self.assertEqual(unassigned_variables(self.script), [])
+
+    def test_the_variable_check_itself_catches_a_use_before_assignment(self):
+        self.assertEqual(unassigned_variables("$a = 1\n$b = $a\n"), [])
+        self.assertEqual(unassigned_variables("$b = $a\n$a = 1\n"), ["a"])
+        self.assertEqual(unassigned_variables("Write-Output $missing"), ["missing"])
+
+    def test_the_cleanup_removes_what_the_quickstart_created_and_nothing_else(self):
+        self.assertIn("Stop-Process", self.script)
+        self.assertNotIn("Get-Process", self.script)
+        self.assertNotRegex(self.script, r"Stop-Process\s+-Name|taskkill|Get-Process[^\n]*Stop-Process")
+        self.assertRegex(self.script, r"Remove-Item\s+-Recurse\s+-Force\s+\$demo\b")
+        self.assertNotIn("scripts\\start.ps1", self.script)
+        self.assertNotIn("scripts\\emergency-stop.ps1", self.script)
 
 
 # ---------------------------------------------------------------- behaviours the documents state
