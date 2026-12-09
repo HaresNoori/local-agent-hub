@@ -1,19 +1,166 @@
 # local-agent-hub
 
-A loopback-only SQLite broker for approval-gated handoffs between local agent tools.
+A small broker that lets several local AI agents pass each other messages and work requests, and that holds each request until an approval call carrying the request's digest has been made with the coordinator token.
+It is meant to listen on loopback only (the Windows start script binds `127.0.0.1`; the code itself checks no peer address) and keeps its state in one SQLite file.
 
-One process (the broker) holds a task queue. Agents, called `agent-a`, `agent-b` and so on here,
-submit tasks. An approver approves each task by its digest before anything runs. Workers then claim
-approved tasks, run them through a restricted command-line adapter, and report results back.
-No task runs, and no result is posted, exported or sent, until an approval call carrying the
-matching digest has been made with the coordinator credential. Reading from outside (polling issue
-comments, importing shared-folder files) and requests to cancel are not approval-gated: they create
-inert records or stop work. See `THREAT_MODEL.md` for what this does and does not protect against.
+## Main limits (summary)
+
+This is a summary. The full list is in [`THREAT_MODEL.md`](THREAT_MODEL.md#residual-risks).
+
+- **Approval is a credential, not proof that a person looked.** An agent connected through MCP holds the same token as the approver and can approve its own work. Keep approval a separate step, with a token the agents do not hold.
+- **Not approval-gated:** reading in from outside (importing shared-folder files, polling issue comments) and cancel requests. Imports and relay dispatches create inert or `awaiting_approval` records. Cancelling needs no digest, and an allow-listed relay sender can cancel a task without approval.
+- **Prompt text from allow-listed relay authors is trusted.** Prompt injection into the downstream model is not addressed.
+- **No sandbox.** A worker runs a local command-line tool with your account's rights.
+- **Same-user trust.** Another process running as your user can read the tokens and edit the database. There is no TLS and no peer check.
+- **Redaction is pattern-based.** Credential formats it does not recognise pass through.
+- **No size cap on results at the API.** Only the adapter caps its output.
+- **One broker, one SQLite file.** No clustering, no backup tooling, no tamper evidence.
+- Not for shared or multi-tenant use, and not for exposure beyond loopback.
+
+Three more points (emergency stop at claim time, webhook specifics, shared-folder sync is not a lock) are in the full list.
+
+## Quickstart
+
+This sends one message between two agents and shows what the hub refuses along the way. It needs Python 3.11 or later, `curl` and `jq`. Run it from the repository root, in one shell, so the variables carry from block to block.
+
+**Platforms.** The commands are for a Linux shell (bash) and were run on Linux with Python 3.13. The hub's own scripts are PowerShell; see "Windows scripts" below and `docs/OPERATIONS.md` for Windows PowerShell 5.1 forms. Check those on your own machine before you rely on them.
+
+The names `agent-a` and `agent-b` are labels. The hub has no registration step. An agent is a bearer token: the first entry in `HUB_WORKER_TOKENS` is `worker-1`, the second is `worker-2`, and a message is addressed to an agent with `target_worker`. Only the coordinator token can send (`/v1/dispatch`) and approve. Worker tokens can claim, heartbeat and complete tasks, and nothing else. So in this walkthrough "agent-a sends" means "whoever holds the coordinator token sends". The tokens below are demo values; use random ones for anything real.
+
+**1. Install and start the hub.** Everything goes in a temporary folder, so the repository stays clean. This installs `requirements.txt`, which allows version ranges, so you get the newest versions it permits. (`requirements-lock.txt` has exact versions; see the note after step 6.)
+
+```bash
+DEMO=$(mktemp -d)
+python3 -m venv "$DEMO/venv"
+"$DEMO/venv/bin/pip" install -q -r requirements.txt
+mkdir -p "$DEMO/workspaces/practice"
+export HUB_COORDINATOR_TOKEN=coord-demo-token-0001
+export HUB_WORKER_TOKENS=worker-token-aaaa,worker-token-bbbb
+export HUB_ENABLE_WORKERS=1
+export HUB_DB_PATH="$DEMO/hub.sqlite3"
+export HUB_ALLOWED_WORKSPACE_ROOTS="$DEMO/workspaces"
+"$DEMO/venv/bin/python" -m uvicorn --factory hub.api:create_app --host 127.0.0.1 --port 8765 --log-level warning &
+HUB_PID=$!
+export HUB=http://127.0.0.1:8765
+curl -s --retry 10 --retry-connrefused --retry-delay 1 $HUB/health
+```
+
+```text
+{"ok":true,"worker_execution_enabled":true,"relay_enabled":false}
+```
+
+**2. Send one message from agent-a to agent-b.** It is stored, not delivered:
+
+```bash
+WS="$DEMO/workspaces/practice"
+curl -s -X POST $HUB/v1/dispatch -H "Authorization: Bearer $HUB_COORDINATOR_TOKEN" -H "Content-Type: application/json" \
+  -d "{\"workspace\":\"$WS\",\"idempotency_key\":\"qs-1\",\"target_worker\":\"worker-2\",\"action_class\":\"message\",\"payload\":{\"kind\":\"message\",\"text\":\"Client file is ready for review.\"}}" \
+  | tee "$DEMO/msg.json" | jq '{id, state, target_worker, task_digest}'
+ID=$(jq -r .id "$DEMO/msg.json"); DIGEST=$(jq -r .task_digest "$DEMO/msg.json")
+```
+
+```text
+{
+  "id": "69dae707-27f1-49b0-bf45-4093de49c503",
+  "state": "awaiting_approval",
+  "target_worker": "worker-2",
+  "task_digest": "c694b71aabf0c8751de5035c7552f4d6592ab9d5c025c279dd9cad2354499e4d"
+}
+```
+
+The id is random and differs on every run. The digest is a hash of the request, so the same content sent from the same workspace path always gives the same digest. Yours will differ here because the temporary folder name differs. Sending the same idempotency key again with the same content does not create a second task: the hub returns the earlier task, whatever state it has reached. The same key with different content is refused with HTTP 409 `idempotency_conflict` (see `docs/HOW_IT_WORKS.md`).
+
+**3. See the refusals.** agent-b asks for work before approval and gets nothing. A wrong digest is refused. A worker token cannot approve and cannot send:
+
+```bash
+curl -s -X POST $HUB/v1/worker/claim -H "Authorization: Bearer worker-token-bbbb" -H "Content-Type: application/json" -d '{"lease_seconds":30}'; echo
+curl -s -w ' (HTTP %{http_code})\n' -X POST $HUB/v1/approve/$ID -H "Authorization: Bearer $HUB_COORDINATOR_TOKEN" -H "Content-Type: application/json" \
+  -d '{"task_digest":"0000000000000000000000000000000000000000000000000000000000000000"}'
+curl -s -w ' (HTTP %{http_code})\n' -X POST $HUB/v1/approve/$ID -H "Authorization: Bearer worker-token-bbbb" -H "Content-Type: application/json" -d "{\"task_digest\":\"$DIGEST\"}"
+curl -s -w ' (HTTP %{http_code})\n' -X POST $HUB/v1/dispatch -H "Authorization: Bearer worker-token-aaaa" -H "Content-Type: application/json" \
+  -d "{\"workspace\":\"$WS\",\"idempotency_key\":\"qs-2\",\"action_class\":\"message\",\"payload\":{\"kind\":\"message\",\"text\":\"Sent with a worker token.\"}}"
+```
+
+```text
+null
+{"detail":{"error":"digest_mismatch","detail":"Approval digest does not match immutable task"}} (HTTP 409)
+{"detail":"Coordinator role required"} (HTTP 403)
+{"detail":"Coordinator role required"} (HTTP 403)
+```
+
+`null` means nothing was handed over.
+
+**4. Approve the exact content, then let agent-b take it.** The approval call carries the digest from step 2. The coordinator token makes the call. The hub does not check who is holding it.
+
+```bash
+curl -s -X POST $HUB/v1/approve/$ID -H "Authorization: Bearer $HUB_COORDINATOR_TOKEN" -H "Content-Type: application/json" \
+  -d "{\"task_digest\":\"$DIGEST\",\"note\":\"read and agreed\"}" | jq '{state, approved_by, approval_note}'
+curl -s -X POST $HUB/v1/worker/claim -H "Authorization: Bearer worker-token-aaaa" -H "Content-Type: application/json" -d '{"lease_seconds":300}'; echo
+curl -s -X POST $HUB/v1/worker/claim -H "Authorization: Bearer worker-token-bbbb" -H "Content-Type: application/json" -d '{"lease_seconds":300}' | tee "$DEMO/claim.json" | jq '{state, worker_id, lease_epoch}'
+```
+
+```text
+{
+  "state": "queued",
+  "approved_by": "coordinator",
+  "approval_note": "read and agreed"
+}
+null
+{
+  "state": "running",
+  "worker_id": "worker-2",
+  "lease_epoch": 1
+}
+```
+
+agent-a's own token gets `null`: the task is addressed to `worker-2`. The claim asks for a 300-second lease, the longest the hub grants (`hub/store.py:Store.claim`), so you can pause before step 5. A report made after the lease ends gets `stale_lease`.
+
+**5. Report the result and read the audit log:**
+
+```bash
+curl -s -X POST $HUB/v1/worker/complete -H "Authorization: Bearer worker-token-bbbb" -H "Content-Type: application/json" \
+  -d "{\"task_id\":\"$ID\",\"worker_id\":\"worker-2\",\"lease_epoch\":$(jq .lease_epoch "$DEMO/claim.json"),\"result\":{\"text\":\"Reviewed.\"}}" | jq '{state, result}'
+curl -s $HUB/v1/logs/$ID -H "Authorization: Bearer $HUB_COORDINATOR_TOKEN" | jq -c '[.[] | {actor, event}]'
+```
+
+```text
+{
+  "state": "completed",
+  "result": {
+    "text": "Reviewed."
+  }
+}
+[{"actor":"coordinator","event":"dispatched"},{"actor":"coordinator","event":"approved"},{"actor":"worker-2","event":"claimed"},{"actor":"worker-2","event":"completed"}]
+```
+
+The log names the sender and the approver both as `coordinator`, because the same token did both. It cannot show whether a person or an agent approved. See `docs/FAQ.md`.
+
+**6. Stop the hub and clean up.**
+
+```bash
+kill $HUB_PID
+rm -rf "$DEMO"
+unset DEMO HUB_PID HUB HUB_COORDINATOR_TOKEN HUB_WORKER_TOKENS HUB_ENABLE_WORKERS HUB_DB_PATH HUB_ALLOWED_WORKSPACE_ROOTS WS ID DIGEST
+```
+
+After these steps `git status` shows no new files in the repository.
+
+**Exact versions.** `requirements-lock.txt` pins every dependency, but its `pywin32==312` line has no platform marker and cannot be installed on Linux. On Linux, drop that line into a temporary copy and install from that:
+
+```bash
+LOCK=$(mktemp)
+grep -vi '^pywin32' requirements-lock.txt > "$LOCK"
+python3 -m venv "${TMPDIR:-/tmp}/hub-lock-venv"
+"${TMPDIR:-/tmp}/hub-lock-venv/bin/pip" install -r "$LOCK"
+rm "$LOCK"
+```
+
+More: `docs/HOW_IT_WORKS.md` (message flow and the approval gate), `docs/OPERATIONS.md` (running it day to day), `docs/FAQ.md` (questions a buyer would ask).
 
 ## Architecture
 
 ```
- agent-a / agent-b             human approver
+ agent-a / agent-b             approver (coordinator token)
  (MCP stdio server) --HTTP--> broker (FastAPI + SQLite, 127.0.0.1) <--HTTP-- worker
                                  |                                         (adapter subprocess)
                                  +-- optional shared-folder bridge ("drive")
@@ -32,9 +179,9 @@ inert records or stop work. See `THREAT_MODEL.md` for what this does and does no
 | `hub/webhook_bridge.py` | One-shot, approval-gated outbound webhook; the connection is pinned to the validated public address from a single DNS lookup |
 | `hub/security.py` | Token comparison, fingerprints, secret redaction |
 
-## Quickstart (Windows PowerShell)
+## Windows scripts
 
-Requires Python 3.11 or later.
+The PowerShell scripts below are the supplied way to run the same broker on Windows. Day-to-day commands for Windows PowerShell 5.1 and for Linux are in `docs/OPERATIONS.md`. Requires Python 3.11 or later.
 
 ```powershell
 scripts\install.ps1 -Approved                  # creates .venv, installs requirements.txt
@@ -43,9 +190,7 @@ scripts\start.ps1 -Approved                    # serves on 127.0.0.1:8765
 scripts\stop.ps1 -Approved
 ```
 
-Pinned versions are in `requirements-lock.txt`. The start script keeps the database in
-`state/hub.sqlite3` (override with `HUB_DB_PATH`; if that is unset the app falls back to
-`./hub.sqlite3` in the working directory). Copy `config.example.json` to `config.json` and review
+Exact versions are in `requirements-lock.txt`, which `install.ps1` does not use (it installs `requirements.txt`). `start.ps1` always keeps the database in `state\hub.sqlite3`: it sets `HUB_DB_PATH` itself, replacing any value you set. If the app is started some other way and `HUB_DB_PATH` is unset, it falls back to `./hub.sqlite3` in the working directory. `start.ps1` does not set `HUB_ALLOWED_WORKSPACE_ROOTS`; set it in the same session first, or every dispatch is refused with `workspace_not_allowed`. Copy `config.example.json` to `config.json` and review
 it before enabling workers.
 
 Point an MCP client at `scripts/mcp-entry.py` (stdio). It talks to the broker at `HUB_BROKER_URL`
@@ -79,8 +224,8 @@ Drive and relay endpoints are off unless enabled with `HUB_ENABLE_DRIVE` / `HUB_
 ## Security model
 
 - **Loopback only.** The start script binds `127.0.0.1`; the server itself checks no peer address. The MCP entry, the worker and the relay client refuse non-loopback broker URLs.
-- **Approval gate.** Task content is hashed. A task runs only after the coordinator credential submits the matching digest. The credential is not proof of a human: an MCP client holds it, so keep approval a separate step you perform. Messages from outside (shared folder, relay) are stored as untrusted data and must be promoted and approved before becoming tasks.
-- **Separate tokens.** Coordinator, worker and relay credentials are distinct environment variables, are not stored in the database, and are redacted from returned output.
+- **Approval gate.** Task content is hashed. A task runs only after the coordinator credential submits the matching digest. The credential is not proof of a human: an MCP client holds it, so keep approval a separate step you perform. Messages from outside (shared folder, relay) are stored as untrusted data. Imports create inert records, which must be promoted and approved before they run; relay dispatches create `awaiting_approval` tasks, which need approval only.
+- **Separate tokens.** Coordinator, worker and relay credentials are distinct environment variables, are not stored in the database, and known token values and common credential patterns are masked in payloads, results, errors, notes and event data. The masking is pattern-based, so a credential in a format it does not recognise passes through.
 - **Restricted workers.** Adapters run a fixed command line, in a fresh directory under the package's task root, with a scrubbed environment, a timeout and an output cap. Workspace paths are checked against an allow-list at dispatch but are not used as working directories. Provider keys pass only through an explicit allow-list.
 - **Fail closed.** Unconfigured adapters refuse to run; an emergency stop blocks new claims.
 
@@ -88,12 +233,24 @@ This is a local coordination tool, not a hardened multi-tenant service. Do not e
 
 ## Tests
 
-```
-pip install -r requirements-lock.txt
-python -m unittest discover -s tests
+Windows (PowerShell, from the repository root, after `scripts\install.ps1 -Approved`):
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-lock.txt
+.\.venv\Scripts\python.exe -m unittest discover -s tests
 ```
 
-187 tests. They use in-process test clients and temporary-directory databases only. They bind no
+Linux (the lock file's `pywin32` line cannot be installed there, so leave it out; the second command runs the tests):
+
+```bash
+python3 -m venv "${TMPDIR:-/tmp}/hub-test-venv"
+grep -vi '^pywin32' requirements-lock.txt | "${TMPDIR:-/tmp}/hub-test-venv/bin/pip" install -r /dev/stdin
+"${TMPDIR:-/tmp}/hub-test-venv/bin/python" -m unittest discover -s tests
+```
+
+One test, `test_mcp.MCPAPITests.test_actual_mcp_stdio_initialize_and_tool_list`, starts `python.exe` and therefore errors on Linux, and one test is skipped there because it covers Windows process-tree behaviour.
+
+They use in-process test clients and temporary-directory databases only. They bind no
 ports, need no running broker, and use fakes for GitHub, the shared folder and the webhook (the
 `127.0.0.1:8765` strings in tests are inert configuration values). `tests/test_refusals.py`,
 `tests/test_approval_gate.py` and `tests/test_webhook_pinning.py` cover refusal and edge paths.
@@ -114,7 +271,7 @@ terms listed one per line in a file you supply. No denylist is stored in the rep
 
 ## Limitations
 
-- Windows-oriented: PowerShell scripts, Windows process-tree handling and command-line limits.
+- Windows-oriented: the supplied scripts are PowerShell, and process-tree termination is implemented for Windows only (elsewhere only the root process of a timed-out task is killed).
 - Adapters are thin wrappers around example CLIs; `agent-d` is a placeholder that always refuses.
 - Single broker, single SQLite file, no clustering.
 - The webhook bridge reads replies only from the folder named in `HUB_WEBHOOK_INBOX_ROOT`. If that is unset, the bridge refuses to run.
