@@ -2,7 +2,7 @@
 
 Part one reads the documents and checks them against the code: the routes, methods, query
 parameters, environment variables, files, functions and links they name. Part two replays the
-README walkthrough in process, using the tokens, target and printed results the README itself
+walkthrough in docs/USAGE.md in process, using the tokens, target and printed results it
 contains. Part three checks the behaviours the documents state about the digest, idempotency,
 restarts, leases, the emergency stop, redaction and rate limits. Nothing here binds a port.
 """
@@ -73,14 +73,14 @@ POWERSHELL_HEADING = "### Windows PowerShell 5.1"
 
 
 def bash_quickstart() -> str:
-    """The README quickstart up to the PowerShell form."""
-    return section(ROOT / "README.md", "## Quickstart").split(POWERSHELL_HEADING)[0]
+    """The USAGE.md quickstart up to the PowerShell form."""
+    return section(ROOT / "docs" / "USAGE.md", "## Quickstart").split(POWERSHELL_HEADING)[0]
 
 
 def powershell_quickstart() -> str:
-    """The PowerShell form of the README quickstart, from its heading to the next second-level heading."""
-    quick = section(ROOT / "README.md", "## Quickstart")
-    assert POWERSHELL_HEADING in quick, "the README quickstart has no PowerShell form"
+    """The PowerShell form of the USAGE.md quickstart, from its heading to the next second-level heading."""
+    quick = section(ROOT / "docs" / "USAGE.md", "## Quickstart")
+    assert POWERSHELL_HEADING in quick, "the USAGE.md quickstart has no PowerShell form"
     return POWERSHELL_HEADING + quick.split(POWERSHELL_HEADING, 1)[1]
 
 
@@ -123,7 +123,7 @@ def curl_requests(body: str):
     for line in code_blocks(body, "bash").split("\n"):
         if "curl" not in line:
             continue
-        url = re.search(r"(?:\$HUB|\$\{HUB\}|http://127\.0\.0\.1:8765)(/[^\s\"']*)", line)
+        url = re.search(r"(?:\$HUB|\$\{HUB\}|http://127\.0\.0\.1:\d+)(/[^\s\"']*)", line)
         if not url:
             continue
         explicit = re.search(r"-X\s+(\w+)", line)
@@ -194,7 +194,7 @@ class EnvironmentTests(unittest.TestCase):
                     self.assertRegex(source, r"[\"'$:]%s\b" % name, "%s uses %s, which hub/ and scripts/ never read" % (doc.name, name))
 
     def test_the_server_entry_point_in_the_quickstart_resolves(self):
-        match = re.search(r"--factory\s+([\w.]+):(\w+)", code_blocks(section(ROOT / "README.md", "## Quickstart"), "bash"))
+        match = re.search(r"--factory\s+([\w.]+):(\w+)", code_blocks(section(ROOT / "docs" / "USAGE.md", "## Quickstart"), "bash"))
         self.assertIsNotNone(match)
         module, function = match.groups()
         path = ROOT / (module.replace(".", "/") + ".py")
@@ -271,7 +271,7 @@ class CitationTests(unittest.TestCase):
 # ---------------------------------------------------------------- the README walkthrough, replayed
 
 class WalkthroughTests(unittest.TestCase):
-    """Replays the README quickstart in process with the values the README contains."""
+    """Replays the USAGE.md quickstart in process with the values it contains."""
 
     def setUp(self):
         quick = bash_quickstart()
@@ -422,6 +422,56 @@ class PowerShellQuickstartTests(unittest.TestCase):
         self.assertRegex(self.script, r"Remove-Item\s+-Recurse\s+-Force\s+\$demo\b")
         self.assertNotIn("scripts\\start.ps1", self.script)
         self.assertNotIn("scripts\\emergency-stop.ps1", self.script)
+
+
+# ---------------------------------------------------------------- the short README quick start
+
+class ReadmeQuickStartTests(unittest.TestCase):
+    """The short start block in README.md must agree with the code and with docs/USAGE.md."""
+
+    def setUp(self):
+        body = text_of(ROOT / "README.md")
+        self.body = body
+        self.block = code_blocks(section(ROOT / "README.md", "## Quick start"), "bash")
+        self.usage = text_of(ROOT / "docs" / "USAGE.md")
+
+    def test_the_server_entry_point_resolves_and_binds_loopback(self):
+        match = re.search(r"--factory\s+([\w.]+):(\w+)", self.block)
+        self.assertIsNotNone(match)
+        module, function = match.groups()
+        path = ROOT / (module.replace(".", "/") + ".py")
+        self.assertTrue(path.is_file(), path)
+        self.assertTrue(defines(ast.parse(text_of(path)), function))
+        self.assertIn("--host 127.0.0.1", self.block)
+
+    def test_the_port_is_the_same_in_the_server_line_and_the_health_url_and_in_usage(self):
+        server = re.findall(r"--port\s+(\d+)", self.block)
+        health = re.findall(r"http://127\.0\.0\.1:(\d+)/health", self.block)
+        usage = re.findall(r"^\$port\s*=\s*(\d+)", self.usage, re.M)
+        self.assertEqual(len(server), 1)
+        self.assertEqual(len(health), 1)
+        self.assertTrue(usage, "docs/USAGE.md PowerShell form sets no $port")
+        self.assertEqual({server[0], health[0]}, set(usage))
+
+    def test_the_health_check_prints_what_the_hub_returns_with_the_readme_settings(self):
+        token = re.search(r"export HUB_COORDINATOR_TOKEN=(\S+)", self.block).group(1)
+        workers = re.search(r"export HUB_WORKER_TOKENS=(\S+)", self.block).group(1)
+        printed = re.search(r"```\n(\{[^`]*\})\n```", self.body).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"HUB_COORDINATOR_TOKEN": token, "HUB_WORKER_TOKENS": workers, "HUB_DB_PATH": str(Path(tmp) / "hub.sqlite3")}
+            with patch.dict(os.environ, env):
+                client = TestClient(create_app())
+                try:
+                    reply = client.get("/health")
+                finally:
+                    client.app.state.store.close()
+        self.assertEqual(reply.status_code, 200)
+        self.assertEqual(reply.text.replace(" ", ""), printed)
+
+    def test_the_readme_points_at_usage_and_its_install_files_exist(self):
+        self.assertIn("(docs/USAGE.md)", self.body)
+        for name in re.findall(r"-r\s+(requirements[\w.-]*\.txt)", self.block):
+            self.assertTrue((ROOT / name).is_file())
 
 
 # ---------------------------------------------------------------- behaviours the documents state
